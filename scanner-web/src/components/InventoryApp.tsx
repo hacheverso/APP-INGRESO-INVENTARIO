@@ -6,6 +6,7 @@ import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
 import { v4 as uuidv4 } from 'uuid';
 import JsBarcode from 'jsbarcode';
+import ProductNameField from './ProductNameField';
 
 type ScanMode = 'UPC_SERIAL' | 'MASSIVE';
 type Currency = 'COP' | 'USD';
@@ -136,6 +137,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
     // Product Database State
     const [productDB, setProductDB] = useState<Record<string, Product>>({});
+    const productNames = React.useMemo(() => Object.values(productDB).map(p => p.NOMBRE).filter(name => typeof name === 'string' && name.trim()), [productDB]);
     const [matchedProduct, setMatchedProduct] = useState<Product | null>(null);
     const [showNewProductModal, setShowNewProductModal] = useState(false);
     const [newProductForm, setNewProductForm] = useState({ UPC: '', NOMBRE: '', SKU: '', IMAGEN: '', CATEGORIA: '' });
@@ -2075,8 +2077,8 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
             {/* Modal: Agregar Producto Nuevo */}
             {showNewProductModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/40 backdrop-blur-sm animate-in fade-in duration-200">
-                    <div className="glass-strong rounded-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+                <div className="fixed left-0 top-0 z-50 flex h-[100dvh] w-[100dvw] items-center justify-center p-4 bg-ink/40 backdrop-blur-sm animate-in fade-in duration-200">
+                    <div className="glass-strong rounded-2xl w-full min-w-0 max-w-2xl max-h-[90dvh] overflow-y-auto animate-in zoom-in-95 duration-200">
                         <div className="px-6 py-4 border-b border-line flex justify-between items-center bg-brand-blue text-white">
                             <div className="flex items-center gap-2"><AlertTriangle size={20} className="text-amber-300" /><h3 className="font-bold text-lg tracking-wide">UPC No Registrado</h3></div>
                             <button onClick={() => { setShowNewProductModal(false); upcRef.current?.select(); }} className="text-white/60 hover:text-white transition-colors"><X size={24} /></button>
@@ -2085,32 +2087,10 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                             <p className="text-sm text-muted mb-2">Ingresa los datos para que el sistema aprenda este código.</p>
                             <div><label className={labelClass}>UPC</label><input type="text" value={newProductForm.UPC} disabled className={`${inputClass} bg-field cursor-not-allowed`} /></div>
 
-                            <div className="relative">
-                                <label className={labelClass}>Nombre del Producto *</label>
-                                <input
-                                    ref={modalNameRef}
-                                    list="existing-product-names"
-                                    type="text"
-                                    value={newProductForm.NOMBRE}
-                                    onChange={e => {
-                                        const newName = e.target.value;
-                                        setNewProductForm(prev => ({
-                                            ...prev,
-                                            NOMBRE: newName,
-                                            SKU: generateSKU(newName, newProductCondicion) // Auto-generar SKU al teclear
-                                        }));
-                                    }}
-                                    onKeyDown={e => handleKeyDown(e, 'modal_submit')}
-                                    className={`${inputClass} pr-24`}
-                                    placeholder="Descripción exacta..."
-                                />
-                                <datalist id="existing-product-names">
-                                    {Array.from(new Set(Object.values(productDB).map(p => p.NOMBRE))).sort().map((name, idx) => (
-                                        <option key={idx} value={name} />
-                                    ))}
-                                </datalist>
-                                <span className="absolute right-4 top-[38px] text-[9px] text-muted font-bold uppercase tracking-widest hidden md:block pointer-events-none">Auto SKU ✓</span>
-                            </div>
+                            <ProductNameField inputRef={modalNameRef} names={productNames} value={newProductForm.NOMBRE}
+                                onChange={name => setNewProductForm(prev => ({ ...prev, NOMBRE: name, SKU: generateSKU(name, newProductCondicion) }))}
+                                onKeyDown={e => handleKeyDown(e, 'modal_submit')} inputClass={inputClass} labelClass={labelClass}
+                            />
 
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 <div className="md:col-span-2">
@@ -2532,11 +2512,6 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
                     {/* Herramientas Secundarias (Iconos y Botón Principal Historial) */}
                     <div className="flex items-center gap-2">
-                        {process.env.NEXT_PUBLIC_INGRESADOS_STAFF_UI === '1' && (
-                            <a href="/admin/equipo" target="_blank" rel="noopener noreferrer" className="rounded-xl border border-line bg-card px-3 py-2 text-xs font-bold text-brand-blue">
-                                Administración · Equipo
-                            </a>
-                        )}
                         {/* Google Sheets Connection Indicator */}
                         <div className="flex items-center gap-0.5">
                             <button 
@@ -3695,11 +3670,6 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
                                 {/* Controls Vertical Stack */}
                                 <div className="w-[180px] flex flex-col gap-3">
-                                    {process.env.NEXT_PUBLIC_INGRESADOS_CAMERA_PILOT === '1' && (
-                                        <a href="/camara" target="_blank" rel="noopener noreferrer" className="rounded-2xl border border-line bg-card px-3 py-2 text-center text-xs font-bold text-brand-blue">
-                                            Ingreso por cámara · Prueba
-                                        </a>
-                                    )}
                                     <button onClick={() => { setMode('UPC_SERIAL'); upcRef.current?.focus(); }} className={`flex-1 flex gap-3 items-center justify-center rounded-2xl border transition-all duration-300 ${mode === 'UPC_SERIAL' ? 'bg-brand-blue/10 border-brand-blue/30 text-brand-blue shadow-[inset_0_0_20px_rgba(58,82,218,0.10)]' : 'bg-card border-line text-muted hover:text-ink-soft shadow-sm'}`}>
                                         <ScanLine size={18} className={mode === 'UPC_SERIAL' ? 'opacity-100' : 'opacity-40'} />
                                         <div className="flex flex-col items-start leading-none text-left">

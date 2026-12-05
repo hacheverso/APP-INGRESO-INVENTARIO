@@ -3,8 +3,9 @@
   "git": {
     "deploymentEnabled": {
       "pilot/ingresados-camara-celular": false,
-      "pilot/ingresados-pin": false
+      "pilot/ingresados-pin": false,
+      "fix/ingresados-clasico": false
     }
   },
-  "buildCommand": "env -u DATABASE_URL -u DIRECT_URL NEXT_PUBLIC_INGRESADOS_CAMERA_PILOT=1 next build"
+  "buildCommand": "env -u DATABASE_URL -u DIRECT_URL next build"
 }
