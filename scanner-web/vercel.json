@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "git": {
     "deploymentEnabled": {
-      "pilot/ingresados-camara-celular": false
+      "pilot/ingresados-camara-celular": false,
+      "pilot/ingresados-pin": false
     }
   },
   "buildCommand": "env -u DATABASE_URL -u DIRECT_URL NEXT_PUBLIC_INGRESADOS_CAMERA_PILOT=1 next build"

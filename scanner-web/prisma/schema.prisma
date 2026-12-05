@@ -112,3 +112,50 @@ model HoldedSalesIndex {
 
   @@unique([userId, key])
 }
+
+model StaffPin {
+  id        String @id @default(cuid())
+  ownerId   String
+  name      String
+  pinDigest String? @unique
+  enabled   Boolean @default(true)
+  createdAt DateTime @default(now())
+  sessions StaffPinSession[]
+  receipts StaffIntake[]
+
+  @@index([ownerId])
+}
+
+model StaffPinSession {
+  digest    String @id
+  staffId   String
+  staff     StaffPin @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+
+  @@index([staffId])
+  @@index([expiresAt])
+}
+
+model StaffPinLimit {
+  key       String @id
+  until     DateTime
+  attempts  Int @default(1)
+
+  @@index([until])
+}
+
+model StaffIntake {
+  id             String @id
+  staffId        String
+  staff          StaffPin @relation(fields: [staffId], references: [id], onDelete: Restrict)
+  ownerId        String
+  provider       String
+  reference      String
+  records        Json
+  status         String @default("PENDING")
+  historyId      String? @unique
+  createdAt      DateTime @default(now())
+  reviewedAt     DateTime?
+
+  @@index([ownerId, status, createdAt])
+}

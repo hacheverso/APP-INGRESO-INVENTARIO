@@ -2532,6 +2532,11 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
                     {/* Herramientas Secundarias (Iconos y Botón Principal Historial) */}
                     <div className="flex items-center gap-2">
+                        {process.env.NEXT_PUBLIC_INGRESADOS_STAFF_UI === '1' && (
+                            <a href="/admin/equipo" target="_blank" rel="noopener noreferrer" className="rounded-xl border border-line bg-card px-3 py-2 text-xs font-bold text-brand-blue">
+                                Administración · Equipo
+                            </a>
+                        )}
                         {/* Google Sheets Connection Indicator */}
                         <div className="flex items-center gap-0.5">
                             <button 
