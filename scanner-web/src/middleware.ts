@@ -10,10 +10,6 @@ const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/register', '/api/p
 export async function middleware(request: NextRequest) {
     const { pathname } = request.nextUrl;
 
-    // Equipo authenticates using its own scoped session in its handlers.
-    // Never grant a team cookie access to the existing inventory APIs.
-    if (pathname === '/equipo' || pathname.startsWith('/api/equipo/')) return NextResponse.next();
-
     // Allow public paths and static assets
     if (
         PUBLIC_PATHS.some(path => pathname.startsWith(path)) ||
