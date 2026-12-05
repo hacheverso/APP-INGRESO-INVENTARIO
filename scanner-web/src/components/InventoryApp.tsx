@@ -2077,8 +2077,8 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
             {/* Modal: Agregar Producto Nuevo */}
             {showNewProductModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/40 backdrop-blur-sm animate-in fade-in duration-200">
-                    <div className="glass-strong rounded-2xl w-full max-w-2xl max-h-[90dvh] overflow-y-auto animate-in zoom-in-95 duration-200">
+                <div className="fixed left-0 top-0 z-50 flex h-[100dvh] w-[100dvw] items-center justify-center p-4 bg-ink/40 backdrop-blur-sm animate-in fade-in duration-200">
+                    <div className="glass-strong rounded-2xl w-full min-w-0 max-w-2xl max-h-[90dvh] overflow-y-auto animate-in zoom-in-95 duration-200">
                         <div className="px-6 py-4 border-b border-line flex justify-between items-center bg-brand-blue text-white">
                             <div className="flex items-center gap-2"><AlertTriangle size={20} className="text-amber-300" /><h3 className="font-bold text-lg tracking-wide">UPC No Registrado</h3></div>
                             <button onClick={() => { setShowNewProductModal(false); upcRef.current?.select(); }} className="text-white/60 hover:text-white transition-colors"><X size={24} /></button>
