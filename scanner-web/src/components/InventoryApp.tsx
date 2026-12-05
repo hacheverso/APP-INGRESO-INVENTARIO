@@ -3690,6 +3690,11 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
                                 {/* Controls Vertical Stack */}
                                 <div className="w-[180px] flex flex-col gap-3">
+                                    {process.env.NEXT_PUBLIC_INGRESADOS_CAMERA_PILOT === '1' && (
+                                        <a href="/camara" target="_blank" rel="noopener noreferrer" className="rounded-2xl border border-line bg-card px-3 py-2 text-center text-xs font-bold text-brand-blue">
+                                            Ingreso por cámara · Prueba
+                                        </a>
+                                    )}
                                     <button onClick={() => { setMode('UPC_SERIAL'); upcRef.current?.focus(); }} className={`flex-1 flex gap-3 items-center justify-center rounded-2xl border transition-all duration-300 ${mode === 'UPC_SERIAL' ? 'bg-brand-blue/10 border-brand-blue/30 text-brand-blue shadow-[inset_0_0_20px_rgba(58,82,218,0.10)]' : 'bg-card border-line text-muted hover:text-ink-soft shadow-sm'}`}>
                                         <ScanLine size={18} className={mode === 'UPC_SERIAL' ? 'opacity-100' : 'opacity-40'} />
                                         <div className="flex flex-col items-start leading-none text-left">
