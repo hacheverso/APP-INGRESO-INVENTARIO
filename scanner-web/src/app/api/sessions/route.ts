@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
+import { purchaseStatus } from '@/lib/purchase-status';
+
+class PurchaseInProgress extends Error {}
 import { getSession } from '@/lib/auth';
 import { fetchSheetsProducts } from '@/lib/sheets';
 
@@ -39,8 +42,7 @@ export async function GET() {
                 totalUnidades: s.totalItems,
                 costoTotalCOP: s.totalCop,
                 monedaBase: sessionMoneda,
-                holdedInvoiceId: s.holdedInvoiceId || null,
-                holdedInvoiceNum: s.holdedInvoiceNum || null,
+                ...purchaseStatus(s),
                 records: s.records.map(r => {
                     const serialesArray = JSON.parse(r.seriales || '[]');
                     const isCOP = r.trm > 1;
@@ -92,36 +94,34 @@ export async function POST(req: Request) {
         const body = await req.json();
         const { id, date, batchName, proveedor, totalItems, totalCop, records } = body;
 
-        if (!id || !records || !Array.isArray(records)) {
+        if (typeof id !== 'string' || !id.trim() || !Array.isArray(records)) {
             return NextResponse.json({ success: false, error: 'Invalid session payload' }, { status: 400 });
         }
 
         const newSession = await prisma.$transaction(async (tx) => {
-            // Si es una re-edición, conservar la fecha original de llegada (createdAt y date):
-            // corregir costos o seriales no convierte el ingreso en uno nuevo.
+            // Actualizar la misma fila conserva fecha, identidad y referencia de
+            // Holded. Los campos de facturación nunca se toman del navegador.
+            const owner = { id, userId: authSession.userId };
             const previa = await tx.historySession.findFirst({
-                where: { id: id, userId: authSession.userId },
-                select: { createdAt: true, date: true }
+                where: owner,
+                select: { holdedInvoiceId: true, holdedInvoiceNum: true }
             });
-
-            // Delete existing session if re-saving (Cascade deletes records)
-            await tx.historySession.deleteMany({
-                where: { id: id, userId: authSession.userId }
-            });
-
-            // Create the parent session
-            const session = await tx.historySession.create({
-                data: {
-                    id: id,
-                    date: previa?.date || date,
-                    batchName: batchName || null,
-                    provider: proveedor || null,
-                    totalItems: totalItems,
-                    totalCop: totalCop,
-                    userId: authSession.userId,
-                    ...(previa ? { createdAt: previa.createdAt } : {})
-                }
-            });
+            const values = { batchName: batchName || null, provider: proveedor || null, totalItems, totalCop };
+            let session;
+            if (previa) {
+                const state = purchaseStatus(previa).holdedInvoiceState;
+                if (state === 'processing' || state === 'review') throw new PurchaseInProgress();
+                // Si otro equipo reservó la factura desde la lectura, abortar
+                // antes de sustituir los registros que se están facturando.
+                const saved = await tx.historySession.updateMany({
+                    where: { ...owner, ...previa }, data: values
+                });
+                if (!saved.count) throw new PurchaseInProgress();
+                session = await tx.historySession.findFirstOrThrow({ where: owner });
+                await tx.historyRecord.deleteMany({ where: { sessionId: id } });
+            } else {
+                session = await tx.historySession.create({ data: { ...owner, date, ...values } });
+            }
 
             // Insert all child records
             if (records.length > 0) {
@@ -144,11 +144,16 @@ export async function POST(req: Request) {
                 });
             }
 
-            return session;
+            return { ...session, ...purchaseStatus(session) };
         });
 
         return NextResponse.json({ success: true, data: newSession });
     } catch (error: any) {
+        if (error instanceof PurchaseInProgress) {
+            return NextResponse.json({
+                success: false, error: 'El estado de la factura cambió o requiere verificación. Revisa el historial antes de guardar.'
+            }, { status: 409 });
+        }
         console.error("Error creating session transaction:", error);
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
