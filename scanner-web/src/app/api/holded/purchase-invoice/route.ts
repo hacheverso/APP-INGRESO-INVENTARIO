@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
+import type { Prisma } from '@prisma/client';
+import { needsReview, purchaseStatus, purchaseToken } from '@/lib/purchase-status';
 import { getSession } from '@/lib/auth';
 import {
     isHoldedConfigured,
@@ -26,8 +28,8 @@ function getBogotaDayKey(): string {
  * Siguiente consecutivo del día calculado desde NUESTRAS sesiones (títulos de
  * lote y facturas ya emitidas), sin depender del listado de Holded.
  */
-async function nextDocNumberFromDb(userId: string, dayKey: string): Promise<string> {
-    const sessions = await prisma.historySession.findMany({
+async function nextDocNumberFromDb(tx: Prisma.TransactionClient, userId: string, dayKey: string): Promise<string> {
+    const sessions = await tx.historySession.findMany({
         where: { userId },
         select: { batchName: true, holdedInvoiceNum: true }
     });
@@ -42,47 +44,102 @@ async function nextDocNumberFromDb(userId: string, dayKey: string): Promise<stri
     return `${dayKey}-${String(maxSeq + 1).padStart(3, '0')}`;
 }
 
+// Solo referencias de facturación. Esta lectura no descarga registros, imágenes,
+// hojas de cálculo ni datos de Holded.
+export async function GET(req: Request) {
+    const auth = await getSession();
+    if (!auth) return NextResponse.json({ success: false, error: 'No autenticado' }, { status: 401 });
+    const id = new URL(req.url).searchParams.get('sessionId');
+    const rows = await prisma.historySession.findMany({
+        where: { userId: auth.userId, ...(id !== null ? { id } : {
+            OR: [{ holdedInvoiceId: { not: null } }, { holdedInvoiceNum: { not: null } }]
+        }) },
+        select: { id: true, holdedInvoiceId: true, holdedInvoiceNum: true }
+    });
+    return NextResponse.json({
+        success: true,
+        data: rows.map(row => ({ id: row.id, ...purchaseStatus(row) }))
+    }, { headers: { 'Cache-Control': 'private, no-store' } });
+}
+
+class InvalidPurchase extends Error {}
+
+// Transacción corta. Los envíos a Holded empiezan solo después del COMMIT.
+// El bloqueo del usuario serializa la elección del consecutivo entre lotes.
+// El UPDATE condicional protege el ingreso y se coordina con la reedición.
+async function reservePurchase(userId: string, id: string, token: string) {
+    return prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+        const claim = await tx.historySession.updateMany({
+            where: { id, userId, holdedInvoiceId: null, holdedInvoiceNum: null },
+            data: { holdedInvoiceId: token }
+        });
+        if (!claim.count) {
+            const row = await tx.historySession.findFirst({
+                where: { id, userId },
+                select: { holdedInvoiceId: true, holdedInvoiceNum: true }
+            });
+            return { blocked: row ? purchaseStatus(row) : null } as const;
+        }
+
+        const session = await tx.historySession.findFirstOrThrow({
+            where: { id, userId, holdedInvoiceId: token },
+            include: { records: true }
+        });
+        const providerName = session.provider?.trim();
+        if (!providerName) throw new InvalidPurchase('Asigna un proveedor al ingreso antes de facturar.');
+        if (!session.records.some(r => r.trm > 1)) {
+            throw new InvalidPurchase('Solo se pueden facturar ingresos en COP con TRM.');
+        }
+        const lote = (session.batchName || '').trim();
+        const docNumber = LOTE_PATTERN.test(lote)
+            ? lote : await nextDocNumberFromDb(tx, userId, getBogotaDayKey());
+        const duplicate = await tx.historySession.findFirst({
+            where: { userId, holdedInvoiceNum: docNumber },
+            select: { id: true }
+        });
+        if (duplicate) {
+            throw new InvalidPurchase(`El número ${docNumber} ya está reservado o facturado en otro ingreso. Revisa el lote.`);
+        }
+        await tx.historySession.update({
+            where: { id, userId, holdedInvoiceId: token },
+            data: { holdedInvoiceNum: docNumber }
+        });
+        return { session, providerName, docNumber } as const;
+    }, { isolationLevel: 'ReadCommitted' });
+}
+
 export async function POST(req: Request) {
+    let reservation: { id: string; userId: string; holdedInvoiceId: string; holdedInvoiceNum: string } | undefined;
+    let sent = false;
     try {
         const authSession = await getSession();
         if (!authSession) return NextResponse.json({ success: false, error: 'No autenticado' }, { status: 401 });
 
-        if (!isHoldedConfigured()) {
-            return NextResponse.json({ success: false, error: 'HOLDED_API_KEY no está configurada en el servidor' }, { status: 500 });
-        }
-
-        const { sessionId, force } = await req.json();
-        if (!sessionId) {
+        const { sessionId } = await req.json();
+        if (typeof sessionId !== 'string' || !sessionId.trim()) {
             return NextResponse.json({ success: false, error: 'sessionId es requerido' }, { status: 400 });
         }
-
-        const session = await prisma.historySession.findFirst({
-            where: { id: sessionId, userId: authSession.userId },
-            include: { records: true }
-        });
-        if (!session) {
-            return NextResponse.json({ success: false, error: 'Sesión no encontrada' }, { status: 404 });
+        if (!isHoldedConfigured()) {
+            return NextResponse.json({ success: false, error: 'Holded no está configurado.' }, { status: 500 });
         }
 
-        if (session.holdedInvoiceId && !force) {
+        const token = purchaseToken();
+        const result = await reservePurchase(authSession.userId, sessionId, token);
+        if ('blocked' in result) {
+            const state = result.blocked;
+            if (!state) return NextResponse.json({ success: false, error: 'Sesión no encontrada' }, { status: 404 });
             return NextResponse.json({
-                success: false,
-                alreadyInvoiced: true,
-                invoiceNum: session.holdedInvoiceNum,
-                error: `Esta sesión ya tiene la factura ${session.holdedInvoiceNum} en Holded`
+                success: false, ...state,
+                alreadyInvoiced: state.holdedInvoiceState === 'created',
+                invoiceNum: state.holdedInvoiceNum,
+                error: state.holdedInvoiceState === 'processing' ? 'Otro equipo está creando la factura.'
+                    : state.holdedInvoiceState === 'review' ? 'Verifica el resultado en Holded. El reenvío está bloqueado.'
+                    : 'Este ingreso ya tiene una factura en Holded.'
             }, { status: 409 });
         }
-
-        const providerName = (session.provider || '').trim();
-        if (!providerName) {
-            return NextResponse.json({ success: false, error: 'La sesión no tiene proveedor asignado. Reábrela, asigna el proveedor y guárdala de nuevo.' }, { status: 400 });
-        }
-
-        // Solo sesiones ingresadas en COP (con TRM) tienen valores reales en pesos
-        const isCopSession = session.records.some(r => r.trm > 1);
-        if (!isCopSession) {
-            return NextResponse.json({ success: false, error: 'Esta sesión fue ingresada en USD sin TRM; solo las sesiones en COP se pueden facturar en Holded.' }, { status: 400 });
-        }
+        const { session, providerName, docNumber } = result;
+        reservation = { id: sessionId, userId: authSession.userId, holdedInvoiceId: token, holdedInvoiceNum: docNumber };
 
         // Agrupar registros por UPC: cantidad total y costo total en COP
         const grouped = new Map<string, { upc: string; sku: string; nombre: string; imagen: string; units: number; totalCop: number }>();
@@ -94,10 +151,6 @@ export async function POST(req: Request) {
             if (!entry.nombre && r.nombre) entry.nombre = r.nombre;
             if (!entry.imagen && r.imagen) entry.imagen = r.imagen;
             grouped.set(key, entry);
-        }
-
-        if (grouped.size === 0) {
-            return NextResponse.json({ success: false, error: 'La sesión no tiene registros para facturar' }, { status: 400 });
         }
 
         // Nombre/SKU/imagen ACTUALES del catálogo (no los congelados en el ingreso),
@@ -151,21 +204,9 @@ export async function POST(req: Request) {
             });
         }
 
-        // 3. Número de factura = título del lote en el historial (ej. 20260710-001),
-        // para que factura e ingreso compartan el mismo número. Si el lote no tiene
-        // ese formato (sesiones antiguas) o es una re-facturación forzada, se toma
-        // el siguiente consecutivo del día según nuestra base de datos.
-        const dayKey = getBogotaDayKey();
-        const loteName = (session.batchName || '').trim();
-        let docNumber: string;
-        if (LOTE_PATTERN.test(loteName) && !(force && session.holdedInvoiceNum)) {
-            docNumber = loteName;
-        } else {
-            docNumber = await nextDocNumberFromDb(authSession.userId, dayKey);
-        }
-
-        // 4. Crear la factura de compra
+        // Desde aquí, incluso un timeout puede corresponder a una compra creada.
         const totalCop = items.reduce((acc, i) => acc + i.unitPriceCop * i.units, 0);
+        sent = true;
         const holdedInvoiceId = await createPurchaseInvoice({
             contactId: supplier.id,
             docNumber,
@@ -174,14 +215,15 @@ export async function POST(req: Request) {
             items
         });
 
-        // 5. Marcar la sesión como facturada
         await prisma.historySession.update({
-            where: { id: session.id },
+            where: reservation,
             data: { holdedInvoiceId, holdedInvoiceNum: docNumber }
         });
 
         return NextResponse.json({
             success: true,
+            holdedInvoiceState: 'created',
+            holdedInvoiceNum: docNumber,
             holdedInvoiceId,
             invoiceNum: docNumber,
             supplierName: providerName,
@@ -190,8 +232,27 @@ export async function POST(req: Request) {
             totalCop,
             createdProducts
         });
-    } catch (error: any) {
+    } catch (error) {
+        if (error instanceof InvalidPurchase) {
+            return NextResponse.json({ success: false, error: error.message }, { status: 400 });
+        }
+        if (reservation) {
+            // Nunca liberar otra reserva ni borrar una confirmación ya guardada.
+            try {
+                await prisma.historySession.updateMany({
+                    where: reservation,
+                    data: sent ? { holdedInvoiceId: needsReview(reservation.holdedInvoiceId) }
+                        : { holdedInvoiceId: null, holdedInvoiceNum: null }
+                });
+            } catch (saveError) {
+                console.error('No se pudo actualizar la reserva de compra', saveError);
+            }
+        }
         console.error('Error creando factura de compra en Holded:', error);
-        return NextResponse.json({ success: false, error: error?.message || 'Error inesperado' }, { status: 500 });
+        return NextResponse.json({
+            success: false,
+            error: sent ? `Verifica la factura ${reservation?.holdedInvoiceNum} en Holded. El reenvío está bloqueado.`
+                : 'No se pudo preparar la compra. Actualiza el historial para verificar su estado.'
+        }, { status: 500 });
     }
 }

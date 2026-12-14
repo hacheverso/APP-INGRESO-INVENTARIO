@@ -7,12 +7,14 @@ import Papa from 'papaparse';
 import { v4 as uuidv4 } from 'uuid';
 import JsBarcode from 'jsbarcode';
 import ProductNameField from './ProductNameField';
+import type { PurchaseStatus } from '@/lib/purchase-status';
+import { checkPurchase, purchaseUrl, usePurchaseStatus } from './usePurchaseStatus';
 
 type ScanMode = 'UPC_SERIAL' | 'MASSIVE';
 type Currency = 'COP' | 'USD';
 export type AppView = 'SCANNER' | 'HISTORY' | 'PRODUCTS' | 'STATS' | 'CRUCE' | 'INVENTARIO'; // Vistas con URL propia
 
-interface HistorySession {
+interface HistorySession extends Partial<PurchaseStatus> {
     id: string; // Timestamp
     fecha: string;
     lote: string;
@@ -21,8 +23,6 @@ interface HistorySession {
     totalUnidades: number;
     costoTotalCOP: number;
     monedaBase: Currency;
-    holdedInvoiceId?: string | null;
-    holdedInvoiceNum?: string | null;
     records: InventoryRecord[];
 }
 
@@ -132,7 +132,19 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
     const [exchangeRate, setExchangeRate] = useState<string>("4000"); // TRM base
 
     // History and Navigation State
-    const [savedSessions, setSavedSessions] = useState<HistorySession[]>([]);
+    const [storedSessions, setSavedSessions] = useState<HistorySession[]>([]);
+    const invoices = usePurchaseStatus(view === 'HISTORY' || view === 'STATS');
+    const savedSessions = React.useMemo(() => storedSessions.map(session => {
+        // Un historial completo puede llegar tarde desde Sheets. No revierte
+        // una confirmación ni modifica los registros de la sesión en edición.
+        if (!invoices.states || session.holdedInvoiceState === 'created') return session;
+        const latest = invoices.states.get(session.id);
+        if (latest) return { ...session, ...latest };
+        if (session.holdedInvoiceState === 'processing') {
+            return { ...session, holdedInvoiceState: 'available' as const, holdedInvoiceId: null, holdedInvoiceNum: null };
+        }
+        return session;
+    }), [storedSessions, invoices.states]);
     const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
 
     // Product Database State
@@ -320,6 +332,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
     const [isAudioEnabled, setIsAudioEnabled] = useState(true);
     const [speechRate, setSpeechRate] = useState<number>(1.0);
     const [deleteConfirm, setDeleteConfirm] = useState<{ id: string | null; type: 'record' | 'session' }>({ id: null, type: 'record' });
+    const submittingInvoice = useRef(false);
     const [holdedInvoicingId, setHoldedInvoicingId] = useState<string | null>(null);
 
     // Refs para control de focus
@@ -985,45 +998,50 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
 
     // Crear factura de compra en Holded a partir de una sesión del historial
     const handleCreateHoldedInvoice = async (session: HistorySession) => {
+        if (submittingInvoice.current || invoices.offline || session.holdedInvoiceState !== 'available') return;
         if (!session.proveedor) {
             showToast("La sesión no tiene proveedor. Reábrela, asigna el proveedor y guárdala de nuevo.", 'error');
             return;
         }
-
-        const confirmMsg = session.holdedInvoiceNum
-            ? `Esta sesión YA tiene la factura ${session.holdedInvoiceNum} en Holded. ¿Crear OTRA factura de compra?`
-            : `¿Crear factura de compra en Holded para "${session.lote}" (${session.totalUnidades} unidades, ${formatMoney(session.costoTotalCOP, 'COP')}) a nombre de "${session.proveedor}"?`;
-        if (!confirm(confirmMsg)) return;
-
+        submittingInvoice.current = true;
         setHoldedInvoicingId(session.id);
         try {
-            const res = await fetch('/api/holded/purchase-invoice', {
+            // La página puede llevar horas abierta. Verificar antes de mostrar la confirmación.
+            const current = await checkPurchase(session.id);
+            if (current.holdedInvoiceState !== 'available') {
+                showToast(current.holdedInvoiceState === 'created'
+                    ? `Este ingreso ya tiene factura en Holded ${current.holdedInvoiceNum || ''}.`
+                    : 'La compra está en curso o pendiente de verificación. No se envió otra factura.', 'info');
+                return;
+            }
+            if (!confirm(`¿Crear factura de compra en Holded para "${session.lote}" (${session.totalUnidades} unidades, ${formatMoney(session.costoTotalCOP, 'COP')}) a nombre de "${session.proveedor}"?`)) return;
+
+            const res = await fetch(purchaseUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ sessionId: session.id, force: !!session.holdedInvoiceNum })
+                body: JSON.stringify({ sessionId: session.id })
             });
             const data = await res.json();
-
-            if (data.success) {
+            if (data.success || data.alreadyInvoiced) {
                 setSavedSessions(prev => prev.map(s => s.id === session.id
-                    ? { ...s, holdedInvoiceId: data.holdedInvoiceId, holdedInvoiceNum: data.invoiceNum }
+                    ? { ...s, holdedInvoiceState: 'created', holdedInvoiceId: data.holdedInvoiceId, holdedInvoiceNum: data.invoiceNum }
                     : s));
+                if (data.alreadyInvoiced) {
+                    showToast(data.error, 'info');
+                    return;
+                }
                 let msg = `Factura ${data.invoiceNum} creada en Holded a nombre de ${data.supplierName} (${data.lineCount} líneas).`;
                 if (data.supplierCreated) msg += ` El proveedor se creó nuevo en Holded.`;
                 if (data.createdProducts > 0) msg += ` Se crearon ${data.createdProducts} productos que no existían en Holded.`;
                 showToast(msg, 'success');
-            } else if (data.alreadyInvoiced) {
-                setSavedSessions(prev => prev.map(s => s.id === session.id
-                    ? { ...s, holdedInvoiceNum: data.invoiceNum }
-                    : s));
-                showToast(`Esta sesión ya tiene la factura ${data.invoiceNum} en Holded.`, 'info');
             } else {
-                showToast(`No se pudo crear la factura en Holded: ${data.error}`, 'error');
+                showToast(data.error || 'Revisa el estado de esta compra en Holded.', res.status === 409 ? 'info' : 'error');
             }
-        } catch (error) {
-            console.error("Error creando factura en Holded:", error);
-            showToast("Error de conexión al crear la factura en Holded.", 'error');
+        } catch {
+            showToast('No se pudo confirmar el estado. Revisa el historial y Holded antes de continuar.', 'error');
         } finally {
+            await invoices.refresh();
+            submittingInvoice.current = false;
             setHoldedInvoicingId(null);
         }
     };
@@ -1738,7 +1756,10 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                 // Sincronizar UI localmente
                 const formattedNewSession: HistorySession = {
                     id: newSessionId,
-                    fecha: newSessionPayload.date,
+                    fecha: data.data.date,
+                    holdedInvoiceId: data.data.holdedInvoiceId,
+                    holdedInvoiceNum: data.data.holdedInvoiceNum,
+                    holdedInvoiceState: data.data.holdedInvoiceState,
                     lote: newSessionPayload.batchName,
                     proveedor: newSessionPayload.proveedor,
                     totalRecords: records.length,
@@ -1803,6 +1824,12 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
         const fresh = await refreshSessions();
         const freshMatch = fresh?.find(s => s.id === session.id);
         if (freshMatch) target = freshMatch;
+        if (target.holdedInvoiceState === 'processing' || target.holdedInvoiceState === 'review') {
+            showToast('Revisa la factura en Holded antes de editar el ingreso.', 'info');
+            return;
+        }
+        if (target.holdedInvoiceState === 'created' &&
+            !confirm('Este ingreso ya tiene factura. Los cambios solo se guardarán en Ingresados y se conservará la factura original en Holded. ¿Continuar?')) return;
 
         if (!target.records || target.records.length === 0) {
             showToast("No se pudieron descargar los registros de este ingreso. Verifica tu conexión y vuelve a intentar.", 'error');
@@ -1974,7 +2001,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
         const totalUsd = usdSessions.reduce((a, s) => a + (s.costoTotalCOP || 0), 0); // en sesiones USD ese campo guarda dólares
         const totalUnidades = savedSessions.reduce((a, s) => a + (s.totalUnidades || 0), 0);
         const unidadesCop = copSessions.reduce((a, s) => a + (s.totalUnidades || 0), 0);
-        const facturadas = savedSessions.filter(s => s.holdedInvoiceNum).length;
+        const facturadas = savedSessions.filter(s => s.holdedInvoiceState === 'created').length;
 
         const proveedores = new Set(savedSessions.map(s => (s.proveedor || '').trim()).filter(Boolean));
 
@@ -3261,10 +3288,13 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                                                     <td className="px-4 py-3 text-right font-mono font-bold text-ink-soft">{s.totalUnidades}</td>
                                                     <td className="px-4 py-3 text-right font-mono font-black text-brand-green-ink whitespace-nowrap">{formatMoney(s.costoTotalCOP, s.monedaBase)}</td>
                                                     <td className="px-6 py-3 text-right">
-                                                        {s.holdedInvoiceNum ? (
-                                                            <span className="inline-flex items-center gap-1 text-[10px] font-black text-brand-green-ink bg-brand-green/10 border border-brand-green/40 px-2 py-0.5 rounded-md uppercase tracking-wider"><CheckCircle size={10} /> {s.holdedInvoiceNum}</span>
+                                                        {s.holdedInvoiceState === 'created' ? (
+                                                            <span className="inline-flex items-center gap-1 text-[10px] font-black text-brand-green-ink bg-brand-green/10 border border-brand-green/40 px-2 py-0.5 rounded-md uppercase tracking-wider"><CheckCircle size={10} /> {s.holdedInvoiceNum || 'Creada'}</span>
                                                         ) : (
-                                                            <span className="text-[10px] font-bold text-faint uppercase tracking-wider">Sin factura</span>
+                                                            <span className="text-[10px] font-bold text-faint uppercase tracking-wider">
+                                                                {s.holdedInvoiceState === 'review' ? 'Verificar en Holded' :
+                                                                    s.holdedInvoiceState === 'processing' ? 'En proceso' : 'Sin factura'}
+                                                            </span>
                                                         )}
                                                     </td>
                                                 </tr>
@@ -3327,25 +3357,33 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                                             </div>
                                         </div>
 
-                                        {session.monedaBase === 'COP' && (
-                                            <button
-                                                onClick={() => handleCreateHoldedInvoice(session)}
-                                                disabled={holdedInvoicingId === session.id}
-                                                className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-xl border transition-colors font-bold text-xs uppercase tracking-wider disabled:opacity-60 disabled:cursor-wait ${
-                                                    session.holdedInvoiceNum
-                                                        ? 'bg-brand-green/10 border-brand-green/50 text-brand-green-ink hover:bg-brand-green/20'
-                                                        : 'bg-brand-blue/10 border-brand-blue/40 text-brand-blue hover:bg-brand-blue hover:text-white'
-                                                }`}
-                                                title={session.holdedInvoiceNum ? `Factura ${session.holdedInvoiceNum} ya creada en Holded (clic para crear otra)` : 'Crear factura de compra en Holded'}
-                                            >
-                                                {holdedInvoicingId === session.id ? (
-                                                    <><RefreshCw size={14} className="animate-spin" /> Creando factura...</>
-                                                ) : session.holdedInvoiceNum ? (
-                                                    <><CheckCircle size={14} /> Holded: {session.holdedInvoiceNum}</>
+                                        {(session.monedaBase === 'COP' || session.holdedInvoiceState === 'created') && (
+                                            <div aria-live="polite" className="w-full text-xs font-bold text-center">
+                                                {session.holdedInvoiceState === 'created' ? (
+                                                    <div className="flex items-center justify-center gap-2 p-2.5 rounded-xl border bg-brand-green/10 border-brand-green/50 text-brand-green-ink">
+                                                        <CheckCircle size={15} /> Factura creada en Holded {session.holdedInvoiceNum}
+                                                    </div>
+                                                ) : session.holdedInvoiceState === 'review' ? (
+                                                    <div className="p-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 text-ink">
+                                                        <AlertTriangle className="inline mr-1" size={15} /> Verificar en Holded · {session.holdedInvoiceNum}
+                                                        <p className="mt-1 font-medium">No se confirmó el resultado. El reenvío está bloqueado.</p>
+                                                    </div>
+                                                ) : session.holdedInvoiceState === 'processing' || holdedInvoicingId === session.id ? (
+                                                    <div className="flex items-center justify-center gap-2 py-2.5 text-brand-blue">
+                                                        <RefreshCw size={14} className="animate-spin" /> Factura en proceso {session.holdedInvoiceNum}
+                                                    </div>
                                                 ) : (
-                                                    <><CloudLightning size={14} /> Crear factura de compra en Holded</>
+                                                    <button
+                                                        onClick={() => handleCreateHoldedInvoice(session)}
+                                                        disabled={!invoices.states || invoices.offline || !!holdedInvoicingId || session.holdedInvoiceState !== 'available'}
+                                                        className="w-full flex items-center justify-center gap-2 p-2.5 rounded-xl border transition-colors uppercase tracking-wider disabled:opacity-60 disabled:cursor-not-allowed bg-brand-blue/10 border-brand-blue/40 text-brand-blue enabled:hover:bg-brand-blue enabled:hover:text-white"
+                                                    >
+                                                        <CloudLightning size={14} />
+                                                        {invoices.offline ? 'Sin conexión · esperando verificación' :
+                                                            !invoices.states ? 'Verificando facturas…' : 'Crear factura de compra en Holded'}
+                                                    </button>
                                                 )}
-                                            </button>
+                                            </div>
                                         )}
 
                                         <div className="flex gap-2 mt-auto pt-4 border-t border-line">
