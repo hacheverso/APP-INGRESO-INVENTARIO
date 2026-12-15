@@ -225,7 +225,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
         setNewProductCondicion(sku.endsWith('-U') ? 'U' : sku.endsWith('-O') ? 'O' : 'N');
         setNewProductForm({ UPC: upc, NOMBRE: prod?.NOMBRE || row.nombre, SKU: sku, IMAGEN: prod?.IMAGEN || row.imagen || '', CATEGORIA: prod?.CATEGORIA || row.categoria || '' });
         setInvEditHoldedId(row.holdedId);
-        setShowNewProductModal(true);
+        setPhotoInfo(null); setShowNewProductModal(true);
     };
 
     // Enviar a Holded el costo ponderado en COP de los productos con costo conocido (solo los que cambiaron)
@@ -901,7 +901,38 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
         }
     };
 
+    const [photoBusy,setPhotoBusy]=useState(false);
+    const [photoInfo,setPhotoInfo]=useState<{key:string;message?:string;version?:string;published?:string;rows?:{row:number;previous:string}[]}|null>(null);
+    const editingPhoto=!!(invEditHoldedId||productDB[newProductForm.UPC]);
+    const photoKey=JSON.stringify([newProductForm,invEditHoldedId]);
+    const photoPanel=photoInfo?.key===photoKey?photoInfo:null;
+    const initialPhoto=productDB[newProductForm.UPC]?.IMAGEN || invRows?.find(r=>r.holdedId===invEditHoldedId)?.imagen || '';
+    const changedPhoto=editingPhoto && newProductForm.IMAGEN.trim()!==initialPhoto;
+    const syncPhoto=async(apply=false)=>{
+        if(photoBusy) return;
+        const {UPC,SKU,NOMBRE,CATEGORIA}=newProductForm;
+        const IMAGEN=newProductForm.IMAGEN.trim();
+        const original=productDB[UPC];
+        if(original && (SKU!==original.SKU || NOMBRE!==original.NOMBRE || CATEGORIA!==(original.CATEGORIA||''))){
+            showToast('Guarda los demás cambios por separado antes de sincronizar la foto.','error');return;
+        }
+        setPhotoBusy(true);
+        try{
+            const res=await fetch('/api/product-photo',{method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({UPC,SKU,NOMBRE,IMAGEN,holdedId:invEditHoldedId,action:apply?'apply':'preview',version:photoPanel?.version})});
+            const data=await res.json();
+            if(!res.ok){setPhotoInfo({key:photoKey,message:data.error});return;}
+            if(!apply){setPhotoInfo({...data,key:photoKey});return;}
+            setProductDB(prev=>({...prev,[UPC]:{...prev[UPC],IMAGEN}}));
+            setInvRows(prev=>prev?.map(r=>r.upc===UPC && r.sku===SKU?{...r,imagen:IMAGEN}:r)??prev);
+            setPhotoInfo({key:photoKey,published:data.published,message:'Foto guardada en Ingresados, Holded y PRODUCTOS. '+(data.published===IMAGEN?'Ya aparece en Lista en Vivo.':'Publicación pendiente de verificar. Consulta de nuevo en unos minutos.')});
+        }catch{setPhotoInfo({key:photoKey,message:'Sin confirmación del servidor. Revisa la ficha antes de reintentar.'});}
+        finally{setPhotoBusy(false);}
+    };
+
     const handleSaveNewProduct = async () => {
+        if(photoBusy) return;
+        if(changedPhoto) return syncPhoto(!!photoPanel?.version);
         const { UPC, NOMBRE, SKU, IMAGEN, CATEGORIA } = newProductForm;
         if (!NOMBRE.trim()) {
             showToast("El nombre del producto es obligatorio.", 'error');
@@ -1093,7 +1124,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
         setMatchedProduct(null);
         setNewProductCondicion(condicion);
         setNewProductForm({ UPC: codigo, NOMBRE: '', SKU: '', IMAGEN: '', CATEGORIA: '' });
-        setShowNewProductModal(true);
+        setPhotoInfo(null); setShowNewProductModal(true);
         showToast(`Código interno generado: ${codigo}. Escribe el nombre del producto.`, 'info');
         setTimeout(() => modalNameRef.current?.focus(), 150);
     };
@@ -2131,6 +2162,20 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                                     </select>
                                 </div>
                                 <div className="flex flex-col">
+                                    {editingPhoto && <div className="mb-3 rounded-xl border border-line p-3 text-sm">
+    <button type="button" disabled={photoBusy} className="font-bold underline" onClick={()=>syncPhoto(false)}>
+        {photoBusy?'Consultando…':'Ver foto publicada y revisar sincronización'}
+    </button>
+    <div role="status" className="mt-1">{photoPanel?.message}</div>
+    {photoPanel?.published && <a className="block underline" href={photoPanel.published} target="_blank" rel="noreferrer">Abrir foto de Lista en Vivo</a>}
+    {photoPanel?.rows && <>
+        {!photoPanel.published && <p>Sin foto pública única para este nombre.</p>}
+        <p>Se actualizará solo la foto en Ingresados, Holded y las siguientes filas de PRODUCTOS.</p>
+        {photoPanel.rows.map(r=><span className="mr-3" key={r.row}>Fila {r.row} {/^https?:\/\//i.test(r.previous) && <a className="underline" href={r.previous} target="_blank" rel="noreferrer">Ver actual</a>}</span>)}
+        <p>Usa una URL nueva para evitar que se conserve la miniatura anterior.</p>
+        <button type="button" disabled={photoBusy||!newProductForm.IMAGEN.trim()} onClick={()=>syncPhoto(true)} className="mt-2 rounded-lg bg-brand-green text-ink p-2 font-bold">Confirmar y sincronizar foto</button>
+    </>}
+</div>}
                                     <label className={labelClass}>URL de Imagen</label>
                                     <div className="flex gap-2 relative items-center">
                                         {newProductForm.IMAGEN && (
@@ -2180,7 +2225,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                                 </div>
                             </div>
                         </div>
-                        <div className="p-4 bg-field flex justify-end gap-3 border-t"><button onClick={() => { setShowNewProductModal(false); upcRef.current?.select(); }} className="px-5 py-2 font-bold text-faint">Cancelar</button><button onClick={handleSaveNewProduct} className="flex gap-2 px-6 py-2 bg-brand-green hover:bg-brand-green-bright text-ink font-black rounded-lg"><PlusCircle size={18} /> Guardar</button></div>
+                        <div className="p-4 bg-field flex justify-end gap-3 border-t"><button onClick={() => { setShowNewProductModal(false); upcRef.current?.select(); }} className="px-5 py-2 font-bold text-faint">Cancelar</button><button onClick={handleSaveNewProduct} className="flex gap-2 px-6 py-2 bg-brand-green hover:bg-brand-green-bright text-ink font-black rounded-lg"><PlusCircle size={18} /> {photoBusy?"Procesando…":changedPhoto?(photoPanel?.version?"Confirmar foto":"Revisar foto"):"Guardar"}</button></div>
                     </div>
                 </div>
             )}
@@ -3501,7 +3546,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                                                             <button 
                                                                 onClick={() => {
                                                                     setNewProductCondicion((prod.SKU || '').endsWith('-U') ? 'U' : (prod.SKU || '').endsWith('-O') ? 'O' : 'N'); setNewProductForm({ UPC: prod.UPC, NOMBRE: prod.NOMBRE, SKU: prod.SKU || '', IMAGEN: prod.IMAGEN || '', CATEGORIA: prod.CATEGORIA || '' });
-                                                                    setShowNewProductModal(true);
+                                                                    setPhotoInfo(null); setShowNewProductModal(true);
                                                                 }} 
                                                                 className="p-2 bg-page hover:bg-brand-blue/20 text-muted hover:text-brand-blue rounded-lg transition-colors border border-line shadow-sm"
                                                                 title="Editar Nombre / Foto"
@@ -3720,7 +3765,7 @@ export default function InventoryScannerApp({ initialView = 'SCANNER' }: { initi
                                                 <button
                                                     onClick={() => {
                                                         setNewProductCondicion('N'); setNewProductForm({ UPC: unknownUpc, NOMBRE: '', SKU: '', IMAGEN: '', CATEGORIA: '' });
-                                                        setShowNewProductModal(true);
+                                                        setPhotoInfo(null); setShowNewProductModal(true);
                                                         setUnknownUpc(null);
                                                         setTimeout(() => modalNameRef.current?.focus(), 100);
                                                     }}
