@@ -13,6 +13,9 @@ import prisma from '@/lib/prisma';
  * renovarExportacion() después de guardar.
  */
 const ETIQUETA = 'exportacion-productos';
+// Next ignora dentro de after() una etiqueta que ya se renovó en la misma petición, así que
+// la segunda renovación necesita la suya.
+const ETIQUETA_SEGUNDA = 'exportacion-productos-segunda';
 const HORAS_MAXIMO = 6;
 const SEGUNDA_RENOVACION_MS = 3000;
 
@@ -42,7 +45,7 @@ async function leerExportacion(email: string) {
 
 /** Catálogo del usuario tal como lo recibe la hoja. Solo abre la base si la copia no sirve. */
 export const obtenerExportacion = unstable_cache(leerExportacion, ['exportacion-productos-v1'], {
-    tags: [ETIQUETA],
+    tags: [ETIQUETA, ETIQUETA_SEGUNDA],
     revalidate: HORAS_MAXIMO * 60 * 60,
 });
 
@@ -51,21 +54,21 @@ export const obtenerExportacion = unstable_cache(leerExportacion, ['exportacion-
  * Nunca lanza, para que un fallo aquí no afecte el guardado que ya se hizo.
  */
 export function renovarExportacion() {
-    const descartar = () => {
+    const descartar = (etiqueta: string) => {
         try {
-            revalidateTag(ETIQUETA, { expire: 0 });
+            revalidateTag(etiqueta, { expire: 0 });
         } catch (error) {
             console.error('No se pudo renovar la copia de la hoja:', error);
         }
     };
 
-    descartar();
+    descartar(ETIQUETA);
     // Si la hoja estaba leyendo la base justo al guardar, pudo dejar una copia con datos de
     // antes. Se descarta otra vez unos segundos después.
     try {
         after(async () => {
             await new Promise(listo => setTimeout(listo, SEGUNDA_RENOVACION_MS));
-            descartar();
+            descartar(ETIQUETA_SEGUNDA);
         });
     } catch (error) {
         console.error('No se pudo programar la segunda renovación de la copia:', error);
