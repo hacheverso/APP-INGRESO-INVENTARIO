@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import prisma from '@/lib/prisma';
+import { obtenerExportacion, UsuarioNoEncontrado } from '@/lib/export-snapshot';
 
 export const dynamic = 'force-dynamic';
 
@@ -9,6 +9,8 @@ export const dynamic = 'force-dynamic';
  *
  * Protegido con un token compartido (variable de entorno SHEETS_EXPORT_TOKEN)
  * porque Apps Script no puede autenticarse con la cookie de sesión.
+ *
+ * Responde con una copia guardada que se renueva al cambiar un producto (ver lib/export-snapshot).
  */
 export async function GET(req: Request) {
     try {
@@ -27,31 +29,12 @@ export async function GET(req: Request) {
             return NextResponse.json({ success: false, error: 'Falta el parámetro email' }, { status: 400 });
         }
 
-        const user = await prisma.user.findUnique({ where: { email } });
-        if (!user) {
-            return NextResponse.json({ success: false, error: `No existe un usuario con el correo ${email}` }, { status: 404 });
-        }
-
-        const products = await prisma.product.findMany({
-            where: { userId: user.id },
-            orderBy: { name: 'asc' }
-        });
-
-        return NextResponse.json({
-            success: true,
-            count: products.length,
-            data: products.map(p => ({
-                UPC: p.upc,
-                SKU: p.sku,
-                NOMBRE: p.name,
-                CATEGORIA: p.category || '',
-                IMAGEN: p.image || '',
-                ULTIMO_COSTO_USD: p.lastCost || 0,
-                CREADO: p.createdAt.toISOString(),
-                ACTUALIZADO: p.updatedAt.toISOString(),
-            }))
-        });
+        const data = await obtenerExportacion(email);
+        return NextResponse.json({ success: true, count: data.length, data });
     } catch (error: any) {
+        if (error instanceof UsuarioNoEncontrado) {
+            return NextResponse.json({ success: false, error: error.message }, { status: 404 });
+        }
         console.error('Error exportando productos:', error);
         return NextResponse.json({ success: false, error: error?.message || 'Error inesperado' }, { status: 500 });
     }

@@ -3,6 +3,7 @@ import prisma from '@/lib/prisma';
 import { getSession } from '@/lib/auth';
 import { fetchSheetsProducts } from '@/lib/sheets';
 import { createHoldedProduct, updateHoldedProduct, deleteHoldedProduct, isHoldedConfigured } from '@/lib/holded';
+import { renovarExportacion } from '@/lib/export-snapshot';
 
 export const dynamic = 'force-dynamic';
 
@@ -125,6 +126,7 @@ export async function POST(req: Request) {
             });
 
             const results = await prisma.$transaction(operations);
+            renovarExportacion();
             return NextResponse.json({ success: true, count: results.length, data: results });
         } 
         
@@ -172,6 +174,8 @@ export async function POST(req: Request) {
             }
         });
 
+        renovarExportacion();
+
         // Sync a Holded cuando el frontend lo pide (crear o editar desde el modal de producto).
         // Best-effort: un fallo en Holded no revierte el guardado local.
         let holded = null;
@@ -190,6 +194,7 @@ export async function POST(req: Request) {
                         where: { upc_userId: { upc: UPC, userId: session.userId } },
                         data: { holdedId: holded.holdedId }
                     }).catch(() => {});
+                    renovarExportacion();
                 }
             } else {
                 holded = { ok: false, error: 'HOLDED_API_KEY no está configurada en el servidor' };
@@ -225,6 +230,7 @@ export async function PUT(req: Request) {
             }
         });
 
+        renovarExportacion();
         return NextResponse.json({ success: true, data: updatedProduct });
     } catch (error: any) {
         console.error("Error updating product:", error);
@@ -249,6 +255,7 @@ export async function DELETE(req: Request) {
             const result = await prisma.product.deleteMany({
                 where: { userId: session.userId }
             });
+            renovarExportacion();
             return NextResponse.json({ success: true, message: `${result.count} productos eliminados del catálogo.`, count: result.count });
         }
 
@@ -278,6 +285,7 @@ export async function DELETE(req: Request) {
             where: { upc_userId: { upc: upc, userId: session.userId } }
         });
 
+        renovarExportacion();
         return NextResponse.json({ success: true, message: "Product deleted successfully", holded });
     } catch (error: any) {
         console.error("Error deleting product:", error);

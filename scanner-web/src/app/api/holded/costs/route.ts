@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getSession } from '@/lib/auth';
 import { isHoldedConfigured, updateHoldedCost } from '@/lib/holded';
+import { renovarExportacion } from '@/lib/export-snapshot';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,6 +13,7 @@ export const dynamic = 'force-dynamic';
  * para no gastar llamadas de la API en productos que no se movieron.
  */
 export async function POST(req: Request) {
+    let productosTocados = false;
     try {
         const authSession = await getSession();
         if (!authSession) return NextResponse.json({ success: false, error: 'No autenticado' }, { status: 401 });
@@ -42,11 +44,15 @@ export async function POST(req: Request) {
             enviados++;
             if (it.upc) {
                 await prisma.product.updateMany({ where: { userId: authSession.userId, upc: it.upc }, data: { holdedCostCop: costo } });
+                productosTocados = true;
             }
         }
         return NextResponse.json({ success: true, enviados, sinCambios, errores });
     } catch (error: any) {
         console.error('Error enviando costos a Holded:', error);
         return NextResponse.json({ success: false, error: error?.message || 'Error inesperado' }, { status: 500 });
+    } finally {
+        // En finally: si falla a mitad de la lista, los que sí se guardaron también llegan a la hoja.
+        if (productosTocados) renovarExportacion();
     }
 }
